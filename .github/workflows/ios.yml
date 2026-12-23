@@ -1,4 +1,3 @@
-#
 name: Build unsigned IPA
 
 on:
@@ -12,7 +11,7 @@ permissions:
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]')
-    runs-on: macos-latest
+    runs-on: macos-15
     env:
       WWW_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_4762707c3c721e73f4aaa64b"
       ASSETS_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_498510f2fac7d081b391b1fa"
@@ -27,11 +26,17 @@ jobs:
 
       - name: Prepare game resources, icon and voice
         run: |
-          set -e
+          set -euo pipefail
+          exec > >(tee -a build.log) 2>&1
+          echo "[prepare] start $(date -u)"
+          node --version
           mkdir -p /tmp/naiwa
           node tools/dl.js "$ASSETS_URL" /tmp/naiwa/assets.zip
           node tools/dl.js "$WWW_URL" /tmp/naiwa/www.zip
+          ls -lh /tmp/naiwa/assets.zip /tmp/naiwa/www.zip
+          rm -rf /tmp/naiwa/assets
           unzip -q -o /tmp/naiwa/assets.zip -d /tmp/naiwa/assets
+          ls -lh /tmp/naiwa/assets
           cp /tmp/naiwa/assets/icon_1024.png NaiwaDdz/icon_1024.png
           cp /tmp/naiwa/assets/boot_voice.wav NaiwaDdz/boot_voice.wav
           ICON=NaiwaDdz/icon_1024.png
@@ -50,35 +55,55 @@ jobs:
           unzip -q -o /tmp/naiwa/www.zip -d NaiwaDdz/www
           test -f NaiwaDdz/www/index.html
           test -f NaiwaDdz/www/game.bundle.js
-          curl -L -sS -o /tmp/naiwa/miniz.zip https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
+          curl -fL --retry 4 --retry-delay 3 -o /tmp/naiwa/miniz.zip https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
           unzip -j -o /tmp/naiwa/miniz.zip miniz.c miniz.h -d NaiwaDdz
-          ls -lh NaiwaDdz/www/index.html NaiwaDdz/www/game.bundle.js NaiwaDdz/boot_voice.wav
+          ls -lh NaiwaDdz/www/index.html NaiwaDdz/www/game.bundle.js NaiwaDdz/boot_voice.wav NaiwaDdz/miniz.c NaiwaDdz/miniz.h
+          echo "[prepare] done $(date -u)"
 
       - name: Install XcodeGen
-        run: brew install xcodegen
+        run: |
+          set -euo pipefail
+          exec > >(tee -a build.log) 2>&1
+          if command -v xcodegen >/dev/null 2>&1; then xcodegen --version; exit 0; fi
+          curl -fL --retry 4 --retry-delay 3 -o /tmp/xcodegen.zip https://github.com/yonaskolb/XcodeGen/releases/download/2.49.1/xcodegen.zip
+          rm -rf /tmp/xcodegen && mkdir -p /tmp/xcodegen
+          unzip -q -o /tmp/xcodegen.zip -d /tmp/xcodegen
+          find /tmp/xcodegen -maxdepth 4 -type f | head -30
+          XG=$(find /tmp/xcodegen -type f -name xcodegen | head -1)
+          test -n "$XG"
+          chmod +x "$XG"
+          echo "XCODEGEN=$XG" >> "$GITHUB_ENV"
+          "$XG" --version
 
       - name: Generate Xcode project
-        run: xcodegen generate
+        run: |
+          set -euo pipefail
+          exec > >(tee -a build.log) 2>&1
+          "$XCODEGEN" generate
 
       - name: Build unsigned app
         run: |
-          set -o pipefail
-          xcodebuild -project NaiwaDdz.xcodeproj -scheme NaiwaDdz -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
+          set -euo pipefail
+          exec > >(tee -a build.log) 2>&1
+          xcodebuild -project NaiwaDdz.xcodeproj -scheme NaiwaDdz -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
 
       - name: Save failure log
         if: failure()
         run: |
           mkdir -p dist
-          cp build.log dist/build-fail.log 2>/dev/null || true
+          cp build.log dist/build-fail.log 2>/dev/null || echo "no build.log" > dist/build-fail.log
+          ls -la dist
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add dist/build-fail.log 2>/dev/null || true
-          git commit -m "build log [skip ci]" 2>/dev/null || true
-          git push 2>/dev/null || true
+          git add -f dist/build-fail.log
+          git commit -m "build log [skip ci]" || true
+          git pull --rebase origin main || true
+          git push origin HEAD:main || true
 
       - name: Package unsigned IPA
         run: |
-          set -e
+          set -euo pipefail
+          exec > >(tee -a build.log) 2>&1
           APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" -print -quit)
           test -d "$APP_PATH"
           test -f "$APP_PATH/www/index.html"
@@ -92,10 +117,12 @@ jobs:
 
       - name: Publish IPA artifact to repo
         run: |
+          set -euo pipefail
           git config user.name "github-actions"
           git config user.email "actions@github.com"
           git add dist
           if ! git diff --cached --quiet; then
             git commit -m "Add unsigned IPA 1.3.3 [skip ci]"
-            git push
+            git pull --rebase origin main || true
+            git push origin HEAD:main
           fi
