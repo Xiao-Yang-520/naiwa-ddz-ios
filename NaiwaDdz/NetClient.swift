@@ -46,6 +46,7 @@ final class NetClient {
         return bytes.map { String(format: "%02x", $0) }.joined()
     }
 
+    /// 返回 challenge HTML 文本；不是挑战页则返回 nil
     private func challengeText(_ data: Data) -> String? {
         guard data.count < 8000, let s = String(data: data, encoding: .utf8) else { return nil }
         if s.contains("slowAES") && s.contains("toNumbers(") { return s }
@@ -62,6 +63,8 @@ final class NetClient {
         let c = ns.substring(with: matches[2].range(at: 1))
         guard let key = hexData(a), let iv = hexData(b), let ct = hexData(c) else { return nil }
         var out = [UInt8](repeating: 0, count: ct.count)
+        let outCap = out.count
+        let ctCount = ct.count
         var got = 0
         var status: CCCryptorStatus = CCCryptorStatus(kCCSuccess)
         ct.withUnsafeBytes { ctBuf in
@@ -76,9 +79,9 @@ final class NetClient {
                             kCCKeySizeAES128,
                             ivBuf.baseAddress,
                             ctBuf.baseAddress,
-                            ct.count,
+                            ctCount,
                             outBuf.baseAddress,
-                            out.count,
+                            outCap,
                             &got
                         )
                     }
@@ -120,6 +123,9 @@ final class NetClient {
             if let e = e {
                 err = e.localizedDescription
             } else if let r = resp as? HTTPURLResponse {
+                if let u = r.url, u.absoluteString != url.absoluteString {
+                    // 重定向后的地址；状态码照常使用
+                }
                 status = r.statusCode
                 data = d ?? Data()
             } else {
@@ -132,6 +138,7 @@ final class NetClient {
         return (status, data, err)
     }
 
+    /// JSON / 文本接口，自动处理 slowAES 验证挑战
     func request(method: String, url: String, body: String?, headersJson: String?) -> (status: Int, body: String, error: String?) {
         var hdrs: [String: String] = [:]
         if let hj = headersJson, let d = hj.data(using: .utf8), let obj = (try? JSONSerialization.jsonObject(with: d)) as? [String: Any] {
