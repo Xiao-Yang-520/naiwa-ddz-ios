@@ -1,3 +1,4 @@
+#
 name: Build unsigned IPA
 
 on:
@@ -11,7 +12,7 @@ permissions:
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]')
-    runs-on: macos-15
+    runs-on: macos-latest
     env:
       WWW_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_4762707c3c721e73f4aaa64b"
       ASSETS_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_498510f2fac7d081b391b1fa"
@@ -78,32 +79,23 @@ jobs:
       - name: Package unsigned IPA
         run: |
           set -e
-          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name 'NaiwaDdz.app' -print -quit)
-          echo "APP_PATH=$APP_PATH"
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" -print -quit)
           test -d "$APP_PATH"
           test -f "$APP_PATH/www/index.html"
-          rm -rf Payload
-          mkdir -p Payload
-          cp -R "$APP_PATH" Payload/NaiwaDdz.app
-          rm -f NaiwaDdz-unsigned-1.3.3.ipa
-          zip -qry NaiwaDdz-unsigned-1.3.3.ipa Payload
-          shasum -a 256 NaiwaDdz-unsigned-1.3.3.ipa | tee ipa.sha256
-          ls -lh NaiwaDdz-unsigned-1.3.3.ipa
+          test -f "$APP_PATH/boot_voice.wav"
+          rm -rf dist Payload
+          mkdir -p dist Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry "dist/NaiwaDdz-unsigned-1.3.3.ipa" Payload
+          shasum -a 256 "dist/NaiwaDdz-unsigned-1.3.3.ipa" | awk '{print $1}' > dist/ipa.sha256
+          ls -lh dist
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: NaiwaDdz-unsigned-ipa
-          path: NaiwaDdz-unsigned-1.3.3.ipa
-
-      - name: Commit IPA to dist
+      - name: Publish IPA artifact to repo
         run: |
-          set -e
-          mkdir -p dist
-          cp NaiwaDdz-unsigned-1.3.3.ipa dist/
-          cp ipa.sha256 dist/
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add dist/NaiwaDdz-unsigned-1.3.3.ipa dist/ipa.sha256
-          git commit -m "Add unsigned IPA 1.3.3 [skip ci]" || true
-          git push
+          git add dist
+          if ! git diff --cached --quiet; then
+            git commit -m "Add unsigned IPA 1.3.3 [skip ci]"
+            git push
+          fi
