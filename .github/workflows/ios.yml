@@ -1,0 +1,109 @@
+name: Build unsigned IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]')
+    runs-on: macos-15
+    env:
+      WWW_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_4762707c3c721e73f4aaa64b"
+      ASSETS_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_498510f2fac7d081b391b1fa"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Prepare game resources, icon and voice
+        run: |
+          set -e
+          mkdir -p /tmp/naiwa
+          node tools/dl.js "$ASSETS_URL" /tmp/naiwa/assets.zip
+          node tools/dl.js "$WWW_URL" /tmp/naiwa/www.zip
+          unzip -q -o /tmp/naiwa/assets.zip -d /tmp/naiwa/assets
+          cp /tmp/naiwa/assets/icon_1024.png NaiwaDdz/icon_1024.png
+          cp /tmp/naiwa/assets/boot_voice.wav NaiwaDdz/boot_voice.wav
+          ICON=NaiwaDdz/icon_1024.png
+          APPICON=NaiwaDdz/Assets.xcassets/AppIcon.appiconset
+          mkdir -p "$APPICON"
+          sips -z 40 40 "$ICON" --out "$APPICON/icon_20@2x.png" >/dev/null
+          sips -z 60 60 "$ICON" --out "$APPICON/icon_20@3x.png" >/dev/null
+          sips -z 58 58 "$ICON" --out "$APPICON/icon_29@2x.png" >/dev/null
+          sips -z 87 87 "$ICON" --out "$APPICON/icon_29@3x.png" >/dev/null
+          sips -z 80 80 "$ICON" --out "$APPICON/icon_40@2x.png" >/dev/null
+          sips -z 120 120 "$ICON" --out "$APPICON/icon_40@3x.png" >/dev/null
+          sips -z 120 120 "$ICON" --out "$APPICON/icon_60@2x.png" >/dev/null
+          sips -z 180 180 "$ICON" --out "$APPICON/icon_60@3x.png" >/dev/null
+          cp "$ICON" "$APPICON/icon_1024.png"
+          rm -rf NaiwaDdz/www && mkdir -p NaiwaDdz/www
+          unzip -q -o /tmp/naiwa/www.zip -d NaiwaDdz/www
+          test -f NaiwaDdz/www/index.html
+          test -f NaiwaDdz/www/game.bundle.js
+          curl -L -sS -o /tmp/naiwa/miniz.zip https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
+          unzip -j -o /tmp/naiwa/miniz.zip miniz.c miniz.h -d NaiwaDdz
+          ls -lh NaiwaDdz/www/index.html NaiwaDdz/www/game.bundle.js NaiwaDdz/boot_voice.wav
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        run: xcodegen generate
+
+      - name: Build unsigned app
+        run: |
+          set -o pipefail
+          xcodebuild -project NaiwaDdz.xcodeproj -scheme NaiwaDdz -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
+
+      - name: Save failure log
+        if: failure()
+        run: |
+          mkdir -p dist
+          cp build.log dist/build-fail.log 2>/dev/null || true
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add dist/build-fail.log 2>/dev/null || true
+          git commit -m "build log [skip ci]" 2>/dev/null || true
+          git push 2>/dev/null || true
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name 'NaiwaDdz.app' -print -quit)
+          echo "APP_PATH=$APP_PATH"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/www/index.html"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/NaiwaDdz.app
+          rm -f NaiwaDdz-unsigned-1.3.3.ipa
+          zip -qry NaiwaDdz-unsigned-1.3.3.ipa Payload
+          shasum -a 256 NaiwaDdz-unsigned-1.3.3.ipa | tee ipa.sha256
+          ls -lh NaiwaDdz-unsigned-1.3.3.ipa
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: NaiwaDdz-unsigned-ipa
+          path: NaiwaDdz-unsigned-1.3.3.ipa
+
+      - name: Commit IPA to dist
+        run: |
+          set -e
+          mkdir -p dist
+          cp NaiwaDdz-unsigned-1.3.3.ipa dist/
+          cp ipa.sha256 dist/
+          git config user.name "github-actions"
+          git config user.email "actions@github.com"
+          git add dist/NaiwaDdz-unsigned-1.3.3.ipa dist/ipa.sha256
+          git commit -m "Add unsigned IPA 1.3.3 [skip ci]" || true
+          git push

@@ -1,0 +1,41 @@
+name: NaiwaDdz
+options:
+  bundleIdPrefix: com.naiwa
+  deploymentTarget:
+    iOS: "13.0"
+targets:
+  NaiwaDdz:
+    type: application
+    platform: iOS
+    deploymentTarget: "13.0"
+    sources:
+      - path: NaiwaDdz
+        excludes:
+          - "Info.plist"
+          - "www"
+          - "boot_voice.wav"
+          - "Assets.xcassets"
+          - "icon_1024.png"
+      - path: NaiwaDdz/www
+        type: folder
+        buildPhase: resources
+      - path: NaiwaDdz/boot_voice.wav
+        buildPhase: resources
+      - path: NaiwaDdz/Assets.xcassets
+        buildPhase: resources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.naiwa.ddz
+        PRODUCT_NAME: NaiwaDdz
+        INFOPLIST_FILE: NaiwaDdz/Info.plist
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: NaiwaDdz/Bridging-Header.h
+        IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGNING_ALLOWED: NO
+        CODE_SIGNING_REQUIRED: NO
+        DEVELOPMENT_TEAM: ""
+        ENABLE_BITCODE: NO
+        GENERATE_INFOPLIST_FILE: NO
