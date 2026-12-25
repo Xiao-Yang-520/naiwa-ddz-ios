@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.3</string>
+	<string>1.3.22</string>
 	<key>CFBundleVersion</key>
-	<string>10303</string>
+	<string>10322</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchScreen</key>
@@ -49,3 +49,7 @@
 	<true/>
 </dict>
 </plist>
+
+
+
+

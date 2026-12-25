@@ -50,6 +50,7 @@ final class HotUpdater {
         let hotTmp = docs.appendingPathComponent("hot_tmp", isDirectory: true)
         let bundleVer = bundledVersion()
 
+        // App 升级后内置版本变化：旧热更目录作废，重新从内置资源开始
         if defaults.string(forKey: "baseVersion") != bundleVer {
             deleteRec(hotRoot)
             deleteRec(hotTmp)
@@ -58,9 +59,22 @@ final class HotUpdater {
             defaults.removeObject(forKey: "ready")
         }
 
+        var hotCorrupt = false
+        if defaults.bool(forKey: "ready") {
+            let hotWWW = hotRoot.appendingPathComponent("www")
+            if !verifyHotDir(hotWWW) {
+                // 图标 / 角色皮肤 / 语音 / 脚本缺文件：判定热更新目录损坏，清掉并强制重新下载
+                hotCorrupt = true
+                deleteRec(hotRoot)
+                deleteRec(hotTmp)
+                defaults.removeObject(forKey: "version")
+                defaults.set(false, forKey: "ready")
+            }
+        }
+
         let currentVersion = defaults.string(forKey: "version") ?? bundleVer
         var res = HotResult(indexURL: nil, versionName: currentVersion)
-        progress("正在检查版本号…", 6)
+        progress("正在检查文件…", 6)
         Thread.sleep(forTimeInterval: 0.35)
 
         do {
@@ -74,7 +88,7 @@ final class HotUpdater {
             let best = pickLatest(items)
             let onlineVer = best.flatMap { ($0["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
 
-            if let item = best, compareVersion(onlineVer, currentVersion) > 0 {
+            if let item = best, hotCorrupt || compareVersion(onlineVer, currentVersion) > 0 {
                 let mode = ((item["mode"] as? String) ?? "hot").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 let force = truthy(item["force"])
                 let dl = ((item["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,9 +107,9 @@ final class HotUpdater {
                 }
 
                 if dl.isEmpty { throw HotError.message("更新条目缺少下载地址") }
-                progress("发现新版本 v\(onlineVer)，正在获取最新资源…", 14)
+                progress("正在检查配置… v\(onlineVer)", 14)
                 guard let blob = NetClient.shared.getData(dl) else { throw HotError.message("下载更新包失败") }
-                progress("正在校验更新包…", 80)
+                progress("正在检查配置…", 80)
                 if size > 0 && Int64(blob.count) != size { throw HotError.message("更新包大小不一致") }
 
                 let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
@@ -103,22 +117,23 @@ final class HotUpdater {
                 try? fm.removeItem(at: zipURL)
                 try blob.write(to: zipURL)
 
-                progress("正在解压更新资源…", 86)
+                progress("正在加载元素…", 86)
                 try install(zip: zipURL, version: onlineVer, bundledVersion: bundleVer, hotRoot: hotRoot, tmp: hotTmp)
                 try? fm.removeItem(at: zipURL)
                 res.versionName = onlineVer
                 res.updated = true
-                progress("更新完成 v\(onlineVer)" + (notes.isEmpty ? "" : "：\(notes)"), 97)
+                progress("资源加载完成 v\(onlineVer)", 97)
                 Thread.sleep(forTimeInterval: 0.25)
             } else {
-                progress("当前已是最新版本", 72)
+                progress("正在加载元素…", 72)
                 Thread.sleep(forTimeInterval: 0.2)
             }
         } catch {
-            progress("检查更新失败，使用本地资源", 72)
+            progress("正在加载本地资源…", 72)
             Thread.sleep(forTimeInterval: 0.2)
         }
 
+        // 决定最终加载哪份资源
         let hotIndex = hotRoot.appendingPathComponent("www").appendingPathComponent("index.html")
         if defaults.bool(forKey: "ready"), fm.fileExists(atPath: hotIndex.path) {
             res.indexURL = hotIndex
@@ -149,8 +164,10 @@ final class HotUpdater {
             let force = truthy(it["force"])
             let isFull = force || mode == "full"
             if isFull {
+                // 强制更新仅认 iOS 或通用平台的安装包，安卓 APK 不处理
                 if plat != "ios" && plat != "general" { continue }
             } else {
+                // 热更新资源全平台通用：安卓端发布的 hot zip 也供 iOS 使用
                 if plat != "ios" && plat != "general" && plat != "android" { continue }
             }
             let prio = plat == "ios" ? 3 : (plat == "general" ? 2 : 1)
@@ -173,6 +190,7 @@ final class HotUpdater {
             throw unzipErr ?? HotError.message("解压更新包失败")
         }
 
+        // 兼容两种包结构：根目录直接是 manifest.json + index.html，或包了一层 www/
         var www = tmp
         var manifest = tmp.appendingPathComponent("manifest.json")
         if !fm.fileExists(atPath: manifest.path) {
@@ -193,6 +211,7 @@ final class HotUpdater {
         if entry.isEmpty { entry = "index.html" }
         if !fm.fileExists(atPath: www.appendingPathComponent(entry).path) { throw HotError.message("更新包缺少入口文件") }
         if !fm.fileExists(atPath: www.appendingPathComponent("game.bundle.js").path) { throw HotError.message("更新包缺少 game.bundle.js") }
+        try verifyManifestFiles(www, mf)
 
         let target = hotRoot.appendingPathComponent("www")
         let backup = hotRoot.appendingPathComponent("www_old")
@@ -214,6 +233,42 @@ final class HotUpdater {
         defaults.set(version, forKey: "version")
         defaults.set(bundledVersion, forKey: "baseVersion")
         defaults.set(true, forKey: "ready")
+    }
+
+    /// 清掉热更新资源，让下次启动重新下载完整包（JS 检测缺文件时可调用）
+    static func clearHot() {
+        let fm = FileManager.default
+        let docs = (try? fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)) ?? fm.temporaryDirectory
+        deleteRec(docs.appendingPathComponent("hot", isDirectory: true))
+        deleteRec(docs.appendingPathComponent("hot_tmp", isDirectory: true))
+        defaults.removeObject(forKey: "version")
+        defaults.set(false, forKey: "ready")
+    }
+
+    private static func verifyManifestFiles(_ www: URL, _ mf: [String: Any]) throws {
+        let fm = FileManager.default
+        guard let files = mf["files"] as? [String], !files.isEmpty else { throw HotError.message("manifest.json 缺少 files 清单") }
+        let base = www.standardizedFileURL.path + "/"
+        for rel in files {
+            let f = www.appendingPathComponent(rel).standardizedFileURL
+            guard f.path.hasPrefix(base) else { throw HotError.message("manifest 路径非法: \(rel)") }
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: f.path, isDirectory: &isDir), !isDir.boolValue else {
+                throw HotError.message("更新包缺少资源文件: \(rel)")
+            }
+            let size = ((try? fm.attributesOfItem(atPath: f.path))?[.size] as? NSNumber)?.int64Value ?? 0
+            if size <= 0 { throw HotError.message("资源文件为空: \(rel)") }
+        }
+    }
+
+    private static func verifyHotDir(_ www: URL) -> Bool {
+        let fm = FileManager.default
+        let manifest = www.appendingPathComponent("manifest.json")
+        let index = www.appendingPathComponent("index.html")
+        let bundle = www.appendingPathComponent("game.bundle.js")
+        guard fm.fileExists(atPath: manifest.path), fm.fileExists(atPath: index.path), fm.fileExists(atPath: bundle.path) else { return false }
+        guard let data = try? Data(contentsOf: manifest), let mf = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return false }
+        return (try? verifyManifestFiles(www, mf)) != nil
     }
 
     private static func deleteRec(_ url: URL) {

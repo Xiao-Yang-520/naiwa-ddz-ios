@@ -13,6 +13,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var progressView: UIProgressView!
     private var statusLabel: UILabel!
     private var versionLabel: UILabel!
+    private var splashWeb: WKWebView?
     private var webView: WKWebView?
     private var bootPlayer: AVAudioPlayer?
     private var currentIndexURL: URL?
@@ -21,7 +22,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = bgColor
-        setupSplash()
+        setupSplashWeb()
         playSplashIntro()
         startUpdateCheck()
     }
@@ -41,6 +42,41 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .landscape }
+
+    /// 最新的底部进度加载页（和网页版一致），替换掉旧的原生检测资源界面
+    private func setupSplashWeb() {
+        let cfg = WKWebViewConfiguration()
+        cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
+        let wv = WKWebView(frame: view.bounds, configuration: cfg)
+        wv.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        wv.isOpaque = false
+        wv.backgroundColor = bgColor
+        wv.scrollView.isScrollEnabled = false
+        wv.scrollView.bounces = false
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        view.addSubview(wv)
+        splashWeb = wv
+        if let res = Bundle.main.resourceURL {
+            let www = res.appendingPathComponent("www")
+            let u = www.appendingPathComponent("splash.html")
+            if FileManager.default.fileExists(atPath: u.path) {
+                wv.loadFileURL(u, allowingReadAccessTo: www)
+            }
+        }
+    }
+
+    private func evalSplash(_ js: String) {
+        DispatchQueue.main.async { [weak self] in
+            self?.splashWeb?.evaluateJavaScript(js, completionHandler: nil)
+        }
+    }
+
+    private func jsQuote(_ s: String) -> String {
+        return s.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "'", with: "\\'")
+            .replacingOccurrences(of: "\n", with: " ")
+    }
 
     private func setupSplash() {
         splash = UIView(frame: view.bounds)
@@ -79,7 +115,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         splash.addSubview(statusLabel)
 
         versionLabel = UILabel()
-        versionLabel.text = "v\(HotUpdater.bundledVersion())"
+        versionLabel.text = "v\(HotUpdater.activeVersion())"
         versionLabel.textColor = UIColor(red: 0.753, green: 0.690, blue: 0.620, alpha: 1.0)
         versionLabel.font = UIFont.systemFont(ofSize: 11, weight: .regular)
         versionLabel.textAlignment = .center
@@ -87,6 +123,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func layoutSplash() {
+        splashWeb?.frame = view.bounds
         guard splash != nil else { return }
         let w = view.bounds.width
         let h = view.bounds.height
@@ -106,23 +143,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     }
 
     private func playSplashIntro() {
-        logoView.transform = CGAffineTransform(scaleX: 0.15, y: 0.15)
-        logoView.alpha = 0
-        progressView.alpha = 0
-        statusLabel.alpha = 0
-        versionLabel.alpha = 0
-
-        UIView.animate(withDuration: 0.75, delay: 0.08, usingSpringWithDamping: 0.55, initialSpringVelocity: 0.8, options: [.curveEaseOut], animations: {
-            self.logoView.alpha = 1
-            self.logoView.transform = .identity
-        }, completion: nil)
-
-        UIView.animate(withDuration: 0.32, delay: 0.26, options: [], animations: {
-            self.progressView.alpha = 1
-            self.statusLabel.alpha = 1
-            self.versionLabel.alpha = 1
-        }, completion: nil)
-
+        // 启动语音「奶娃斗地主」
         if let u = Bundle.main.url(forResource: "boot_voice", withExtension: "wav") {
             bootPlayer = try? AVAudioPlayer(contentsOf: u)
             bootPlayer?.volume = 1.0
@@ -133,12 +154,10 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func startUpdateCheck() {
         HotUpdater.run(progress: { [weak self] text, pct in
-            DispatchQueue.main.async {
-                guard let self = self else { return }
-                self.statusLabel.text = text
-                let v = Float(max(4, min(100, pct))) / 100.0
-                self.progressView.setProgress(v, animated: true)
-            }
+            guard let self = self else { return }
+            let safe = self.jsQuote(text)
+            let v = max(4, min(100, pct))
+            self.evalSplash("window.__splashProgress && window.__splashProgress('\(safe)', \(v))")
         }, done: { [weak self] result in
             self?.handleUpdate(result)
         })
@@ -146,17 +165,13 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     private func handleUpdate(_ res: HotResult) {
         if res.forceUpdate {
-            versionLabel.text = "v\(res.forceVersion)"
-            statusLabel.text = "发现新版本 v\(res.forceVersion)，请更新后再进入"
-            progressView.setProgress(1.0, animated: true)
+            evalSplash("window.__splashForce && window.__splashForce('\(jsQuote(res.forceVersion))')")
             showForceUpdate(res)
             return
         }
-        versionLabel.text = "v\(res.versionName)"
-        statusLabel.text = res.updated ? "资源更新完成，正在进入游戏…" : "资源加载完成，正在进入游戏…"
-        progressView.setProgress(1.0, animated: true)
+        evalSplash("window.__splashDone && window.__splashDone('\(jsQuote(res.versionName))')")
         guard let url = res.indexURL else {
-            statusLabel.text = "缺少游戏资源，请检查安装包"
+            evalSplash("window.__splashDone && window.__splashDone('\(jsQuote(res.versionName))')")
             return
         }
         loadGame(indexURL: url, version: res.versionName)
@@ -202,6 +217,7 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
           getVersion: function(){ return "\(version)"; },
           getDeviceId: function(){ return "\(deviceId)"; },
           share: function(title){ try { window.webkit.messageHandlers.naier.postMessage({type:'share', title:String(title||'')}); } catch(e){} },
+          repairResources: function(){ try { window.webkit.messageHandlers.naier.postMessage({type:'repair'}); } catch(e){} },
           httpRequest: function(id, method, url, headersJson, body){ try { window.webkit.messageHandlers.naier.postMessage({type:'http', id:String(id||''), method:String(method||'GET'), url:String(url||''), headers:String(headersJson||'{}'), body:String(body||'')}); } catch(e){} }
         };
         """
@@ -238,16 +254,22 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private func revealGame() {
         if revealed { return }
         revealed = true
-        guard let s = splash else { return }
+        if let s = splash { s.isHidden = true }
+        guard let sw = splashWeb, !sw.isHidden else { return }
         UIView.animate(withDuration: 0.28, animations: {
-            s.alpha = 0
+            sw.alpha = 0
         }, completion: { _ in
-            s.isHidden = true
-            s.alpha = 1
+            sw.isHidden = true
+            sw.alpha = 1
         })
     }
 
+    // MARK: - WebView delegates
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        updateInsets()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) { [weak self] in self?.updateInsets() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.55) { [weak self] in self?.updateInsets() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.48) { [weak self] in
             self?.revealGame()
         }
@@ -291,6 +313,8 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         present(alert, animated: true, completion: nil)
     }
 
+    // MARK: - Bridge messages
+
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
         if message.name != "naier" { return }
         guard let body = message.body as? [String: Any], let type = body["type"] as? String else { return }
@@ -303,6 +327,26 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
                 pop.permittedArrowDirections = []
             }
             present(ac, animated: true, completion: nil)
+            return
+        }
+        if type == "repair" {
+            // 资源缺失：清掉热更新目录，重新走启动更新流程下载完整资源包
+            HotUpdater.clearHot()
+            webView?.isHidden = true
+            revealed = false
+            if let sw = splashWeb {
+                sw.isHidden = false
+                sw.alpha = 1
+                if let res = Bundle.main.resourceURL {
+                    let www = res.appendingPathComponent("www")
+                    let u = www.appendingPathComponent("splash.html")
+                    if FileManager.default.fileExists(atPath: u.path) {
+                        sw.loadFileURL(u, allowingReadAccessTo: www)
+                    }
+                }
+            }
+            evalSplash("window.__splashProgress && window.__splashProgress('正在检查文件…', 6)")
+            startUpdateCheck()
             return
         }
         if type == "http" {
