@@ -1,0 +1,75 @@
+workflows:
+  ios-unsigned:
+    name: 奶娃斗地主 1.5.10 未签名 IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      node: 20
+      xcode: latest
+      vars:
+        WWW_URL: "https://gitee.com/yao-xis-520/naiwa-updates/releases/download/v1.5.10/www-1.5.10.zip"
+        WWW_FALLBACK: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_47b8e55d3a120f54018beb51"
+        ASSETS_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_498510f2fac7d081b391b1fa"
+    scripts:
+      - name: 准备网页包、图标与启动语音
+        script: |
+          set -e
+          mkdir -p /tmp/naiwa
+          node tools/dl.js "$ASSETS_URL" /tmp/naiwa/assets.zip
+          node tools/dl.js "$WWW_URL" /tmp/naiwa/www.zip || node tools/dl.js "$WWW_FALLBACK" /tmp/naiwa/www.zip
+          unzip -q -o /tmp/naiwa/assets.zip -d /tmp/naiwa/assets
+          cp /tmp/naiwa/assets/icon_1024.png NaiwaDdz/icon_1024.png
+          cp /tmp/naiwa/assets/boot_voice.wav NaiwaDdz/boot_voice.wav
+          ICON=NaiwaDdz/icon_1024.png
+          APPICON=NaiwaDdz/Assets.xcassets/AppIcon.appiconset
+          mkdir -p "$APPICON"
+          sips -z 40 40 "$ICON" --out "$APPICON/icon_20@2x.png" >/dev/null
+          sips -z 60 60 "$ICON" --out "$APPICON/icon_20@3x.png" >/dev/null
+          sips -z 58 58 "$ICON" --out "$APPICON/icon_29@2x.png" >/dev/null
+          sips -z 87 87 "$ICON" --out "$APPICON/icon_29@3x.png" >/dev/null
+          sips -z 80 80 "$ICON" --out "$APPICON/icon_40@2x.png" >/dev/null
+          sips -z 120 120 "$ICON" --out "$APPICON/icon_40@3x.png" >/dev/null
+          sips -z 120 120 "$ICON" --out "$APPICON/icon_60@2x.png" >/dev/null
+          sips -z 180 180 "$ICON" --out "$APPICON/icon_60@3x.png" >/dev/null
+          cp "$ICON" "$APPICON/icon_1024.png"
+          rm -rf NaiwaDdz/www && mkdir -p NaiwaDdz/www
+          unzip -q -o /tmp/naiwa/www.zip -d NaiwaDdz/www
+          test -f NaiwaDdz/www/index.html
+          test -f NaiwaDdz/www/game.bundle.js
+          curl -L -sS -o /tmp/naiwa/miniz.zip https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
+          unzip -j -o /tmp/naiwa/miniz.zip miniz.c miniz.h -d NaiwaDdz
+          ls -lh NaiwaDdz/www/index.html NaiwaDdz/www/game.bundle.js NaiwaDdz/boot_voice.wav
+
+      - name: 安装 XcodeGen
+        script: |
+          set -e
+          if ! command -v xcodegen >/dev/null 2>&1; then brew install xcodegen; fi
+          xcodegen --version
+
+      - name: 生成 Xcode 工程
+        script: xcodegen generate
+
+      - name: 编译未签名 App
+        script: |
+          set -o pipefail
+          xcodebuild -project NaiwaDdz.xcodeproj -scheme NaiwaDdz -sdk iphoneos -configuration Release -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build 2>&1 | tee build.log
+
+      - name: 打包未签名 IPA
+        script: |
+          set -e
+          APP_PATH=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name 'NaiwaDdz.app' -print -quit)
+          echo "APP_PATH=$APP_PATH"
+          test -d "$APP_PATH"
+          test -f "$APP_PATH/www/index.html"
+          rm -rf Payload
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/NaiwaDdz.app
+          rm -f NaiwaDdz-unsigned-1.5.10.ipa
+          zip -qry NaiwaDdz-unsigned-1.5.10.ipa Payload
+          shasum -a 256 NaiwaDdz-unsigned-1.5.10.ipa | tee ipa.sha256
+          ls -lh NaiwaDdz-unsigned-1.5.10.ipa
+
+    artifacts:
+      - NaiwaDdz-unsigned-1.5.10.ipa
+      - ipa.sha256
+      - build.log

@@ -8,25 +8,23 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: ios-ipa-build
+  cancel-in-progress: false
+
 jobs:
   build:
     if: github.event_name == 'workflow_dispatch' || !contains(github.event.head_commit.message, '[skip ci]')
     runs-on: macos-15
+    timeout-minutes: 90
     env:
-      WWW_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_47b8e55d3a120f54018beb51"
+      WWW_URL: "https://gitee.com/yao-xis-520/naiwa-updates/releases/download/v1.5.10/www-1.5.10.zip"
+      WWW_FALLBACK: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_47b8e55d3a120f54018beb51"
       ASSETS_URL: "https://zhixi.dpdns.org/naiwa/?api=dl&id=f_498510f2fac7d081b391b1fa"
+      APP_VERSION: "1.5.10"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
-
-      - name: Fix compatibility
-        run: |
-          set -e
-          sed -i '' 's/raw\.data(using: \.utf8)!\.sha256Hex()/raw.sha256Hex()/' NaiwaDdz/MainViewController.swift || true
-          sed -i '' 's/completionHandler: nil/handler: nil/' NaiwaDdz/MainViewController.swift || true
-          sed -i '' 's/"13\.0"/"15.0"/' project.yml || true
-          grep -n "sha256Hex" NaiwaDdz/MainViewController.swift | head -5
-          grep -n "IPHONEOS_DEPLOYMENT_TARGET\|iOS:" project.yml | head -5
 
       - name: Setup Node
         uses: actions/setup-node@v4
@@ -38,7 +36,7 @@ jobs:
           set -e
           mkdir -p /tmp/naiwa
           node tools/dl.js "$ASSETS_URL" /tmp/naiwa/assets.zip
-          node tools/dl.js "$WWW_URL" /tmp/naiwa/www.zip
+          node tools/dl.js "$WWW_URL" /tmp/naiwa/www.zip || node tools/dl.js "$WWW_FALLBACK" /tmp/naiwa/www.zip
           unzip -q -o /tmp/naiwa/assets.zip -d /tmp/naiwa/assets
           cp /tmp/naiwa/assets/icon_1024.png NaiwaDdz/icon_1024.png
           cp /tmp/naiwa/assets/boot_voice.wav NaiwaDdz/boot_voice.wav
@@ -58,6 +56,7 @@ jobs:
           unzip -q -o /tmp/naiwa/www.zip -d NaiwaDdz/www
           test -f NaiwaDdz/www/index.html
           test -f NaiwaDdz/www/game.bundle.js
+          grep -o '"version"[^,]*' NaiwaDdz/www/manifest.json | head -2
           curl -L -sS -o /tmp/naiwa/miniz.zip https://github.com/richgel999/miniz/releases/download/3.0.2/miniz-3.0.2.zip
           unzip -j -o /tmp/naiwa/miniz.zip miniz.c miniz.h -d NaiwaDdz
           ls -lh NaiwaDdz/www/index.html NaiwaDdz/www/game.bundle.js NaiwaDdz/boot_voice.wav
@@ -94,25 +93,25 @@ jobs:
           rm -rf Payload
           mkdir -p Payload
           cp -R "$APP_PATH" Payload/NaiwaDdz.app
-          rm -f NaiwaDdz-unsigned-1.5.3.ipa
-          zip -qry NaiwaDdz-unsigned-1.5.3.ipa Payload
-          shasum -a 256 NaiwaDdz-unsigned-1.5.3.ipa | tee ipa.sha256
-          ls -lh NaiwaDdz-unsigned-1.5.3.ipa
+          rm -f "NaiwaDdz-unsigned-$APP_VERSION.ipa"
+          zip -qry "NaiwaDdz-unsigned-$APP_VERSION.ipa" Payload
+          shasum -a 256 "NaiwaDdz-unsigned-$APP_VERSION.ipa" | tee ipa.sha256
+          ls -lh "NaiwaDdz-unsigned-$APP_VERSION.ipa"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: NaiwaDdz-unsigned-ipa
-          path: NaiwaDdz-unsigned-1.5.3.ipa
+          name: NaiwaDdz-unsigned-ipa-1.5.10
+          path: NaiwaDdz-unsigned-1.5.10.ipa
 
       - name: Commit IPA to dist
         run: |
           set -e
           mkdir -p dist
-          cp NaiwaDdz-unsigned-1.5.3.ipa dist/
+          cp "NaiwaDdz-unsigned-$APP_VERSION.ipa" dist/
           cp ipa.sha256 dist/
           git config user.name "github-actions"
           git config user.email "actions@github.com"
-          git add dist/NaiwaDdz-unsigned-1.5.3.ipa dist/ipa.sha256
-          git commit -m "Add unsigned IPA 1.5.3 [skip ci]" || true
+          git add "dist/NaiwaDdz-unsigned-$APP_VERSION.ipa" dist/ipa.sha256
+          git commit -m "Add unsigned IPA $APP_VERSION [skip ci]" || true
           git push

@@ -1,8 +1,10 @@
 import UIKit
 import WebKit
 import AVFoundation
+import Security
+import CryptoKit
 
-final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler {
+final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDelegate, WKScriptMessageHandler, UIImagePickerControllerDelegate, UINavigationControllerDelegate {
     private let bgColor = UIColor(red: 1.0, green: 0.973, blue: 0.906, alpha: 1.0)
     private let inkColor = UIColor(red: 0.42, green: 0.34, blue: 0.27, alpha: 1.0)
     private let orangeColor = UIColor(red: 1.0, green: 0.714, blue: 0.282, alpha: 1.0)
@@ -14,10 +16,13 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
     private var statusLabel: UILabel!
     private var versionLabel: UILabel!
     private var splashWeb: WKWebView?
+    private var updatePopup: UpdatePopupView?
+    private var ipaDownload: IpaDownloader?
     private var webView: WKWebView?
     private var bootPlayer: AVAudioPlayer?
     private var currentIndexURL: URL?
     private var revealed = false
+    private var pickRequestId = ""
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -163,38 +168,213 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         })
     }
 
+    /// 用户在可选更新弹窗里点了「暂不更新」：跳过完整安装包检查，只做热更新并进入游戏
+    private func startHotOnlyCheck() {
+        HotUpdater.runHotOnly(progress: { [weak self] text, pct in
+            guard let self = self else { return }
+            let safe = self.jsQuote(text)
+            let v = max(4, min(100, pct))
+            self.evalSplash("window.__splashProgress && window.__splashProgress('\(safe)', \(v))")
+        }, done: { [weak self] result in
+            self?.handleUpdate(result)
+        })
+    }
+
     private func handleUpdate(_ res: HotResult) {
-        if res.forceUpdate {
-            evalSplash("window.__splashForce && window.__splashForce('\(jsQuote(res.forceVersion))')")
-            showForceUpdate(res)
+        if res.hasApkUpdate {
+            // 打开软件发现有新版本：弹圆角更新弹窗（补丁已经在启动进度条里自动装好，不弹这个）
+            showUpdatePopup(res)
             return
         }
         evalSplash("window.__splashDone && window.__splashDone('\(jsQuote(res.versionName))')")
         guard let url = res.indexURL else {
-            evalSplash("window.__splashDone && window.__splashDone('\(jsQuote(res.versionName))')")
             return
         }
         loadGame(indexURL: url, version: res.versionName)
     }
 
-    private func showForceUpdate(_ res: HotResult) {
-        let notes = res.notes.isEmpty ? "需要更新到最新版本才能继续游戏" : res.notes
-        let msg = notes + "\n\n当前版本 v\(HotUpdater.bundledVersion())\n最新版本 v\(res.forceVersion)\n点击「立即更新」下载安装包，安装完成后再回来进入游戏。"
-        let alert = UIAlertController(title: "发现新版本 v\(res.forceVersion)", message: msg, preferredStyle: .alert)
-        alert.addAction(UIAlertAction(title: "立即更新", style: .default) { _ in
-            if let u = URL(string: res.forceURL) {
-                UIApplication.shared.open(u, options: [:], completionHandler: nil)
-            }
-        })
-        present(alert, animated: true, completion: nil)
+    private func showUpdatePopup(_ res: HotResult) {
+        updatePopup?.removeFromSuperview()
+        let pop = UpdatePopupView(latest: res.forceVersion, current: HotUpdater.bundledVersion(), notes: res.notes, mandatory: res.forceUpdate)
+        pop.frame = view.bounds
+        pop.onUpdate = { [weak self] in self?.startIpaDownload(res) }
+        pop.onLater = { [weak self] in
+            guard let self = self else { return }
+            self.updatePopup?.removeFromSuperview()
+            self.updatePopup = nil
+            self.startHotOnlyCheck()
+        }
+        view.addSubview(pop)
+        updatePopup = pop
     }
 
+    /// 点「立即更新」：在软件内把完整安装包（IPA）下载好，下完直接弹出系统「用其他应用打开」去安装（不跳浏览器 / 不打网址）
+    private func startIpaDownload(_ res: HotResult) {
+        guard let pop = updatePopup else { return }
+        guard let u = URL(string: res.forceURL) else {
+            pop.setFailed("更新地址无效，请稍后重试")
+            return
+        }
+        let fm = FileManager.default
+        let docs = (try? fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)) ?? fm.temporaryDirectory
+        let dir = docs.appendingPathComponent("update", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: nil)
+        let dest = dir.appendingPathComponent("naiwa-v" + res.forceVersion + ".ipa")
+        pop.setDownloading()
+        let dl = IpaDownloader()
+        ipaDownload = dl
+        dl.start(url: u, dest: dest, progress: { [weak pop] pct in
+            pop?.setProgress(pct)
+        }, done: { [weak self] ok, fileURL in
+            guard let self = self else { return }
+            self.ipaDownload = nil
+            if ok, let f = fileURL {
+                self.updatePopup?.setDone()
+                self.shareDownloadedFile(f)
+            } else {
+                self.updatePopup?.setFailed("下载失败，请检查网络后重试")
+            }
+        })
+    }
+
+    private func shareDownloadedFile(_ url: URL) {
+        let ac = UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        if let pc = ac.popoverPresentationController {
+            pc.sourceView = view
+            pc.sourceRect = CGRect(x: view.bounds.midX, y: view.bounds.midY, width: 1, height: 1)
+            pc.permittedArrowDirections = []
+        }
+        present(ac, animated: true, completion: nil)
+    }
+
+    // MARK: - 设备 ID / 设备名称
+
+    /// 钥匙串读写：卸载重装后仍然保留，账号（设备 ID）不会丢
+    private func keychainGet(_ account: String) -> String? {
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.naiwa.ddz.device",
+            kSecAttrAccount as String: account,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne,
+        ]
+        var out: AnyObject?
+        let st = SecItemCopyMatching(q as CFDictionary, &out)
+        guard st == errSecSuccess, let d = out as? Data, let s = String(data: d, encoding: .utf8) else { return nil }
+        return s
+    }
+
+    private func keychainSet(_ account: String, _ value: String) {
+        let data = value.data(using: .utf8) ?? Data()
+        let q: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: "com.naiwa.ddz.device",
+            kSecAttrAccount as String: account,
+        ]
+        SecItemDelete(q as CFDictionary)
+        var add = q
+        add[kSecValueData as String] = data
+        add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlock
+        SecItemAdd(add as CFDictionary, nil)
+    }
+
+    /// 设备 ID：优先钥匙串（删了 App 再装也不变）；没有就按 IDFV 派生后写进钥匙串
     private func loadDeviceId() -> String {
-        let key = "naier_device_id"
-        if let id = UserDefaults.standard.string(forKey: key), id.count >= 16 { return id }
-        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "").lowercased()
-        UserDefaults.standard.set(id, forKey: key)
+        let account = "device_id"
+        if let saved = keychainGet(account), saved.count >= 16 {
+            UserDefaults.standard.set(saved, forKey: "naier_device_id")
+            return saved
+        }
+        if let cached = UserDefaults.standard.string(forKey: "naier_device_id"), cached.count >= 16 {
+            keychainSet(account, cached)
+            return cached
+        }
+        var raw = ""
+        if let idfv = UIDevice.current.identifierForVendor?.uuidString {
+            raw = "naiwa-ios-v1|" + idfv.replacingOccurrences(of: "-", with: "").lowercased()
+        }
+        if raw.isEmpty { raw = UUID().uuidString }
+        let id = raw.sha256Hex()
+        keychainSet(account, id)
+        UserDefaults.standard.set(id, forKey: "naier_device_id")
         return id
+    }
+
+    /// 设备名称：iPhone 16 Pro Max / iPad Pro 之类，给登录页「账号信息」展示
+    private func deviceName() -> String {
+        var sys = utsname()
+        uname(&sys)
+        let machine = withUnsafePointer(to: &sys.machine) {
+            $0.withMemoryRebound(to: CChar.self, capacity: 1) { String(cString: $0) }
+        }
+        if let name = Self.modelNames[machine] { return name }
+        if machine.hasPrefix("iPhone") { return "iPhone" }
+        if machine.hasPrefix("iPad") { return "iPad" }
+        return UIDevice.current.model
+    }
+
+    private static let modelNames: [String: String] = [
+        "iPhone12,1": "iPhone 11", "iPhone12,3": "iPhone 11 Pro", "iPhone12,5": "iPhone 11 Pro Max",
+        "iPhone13,1": "iPhone 12 mini", "iPhone13,2": "iPhone 12", "iPhone13,3": "iPhone 12 Pro", "iPhone13,4": "iPhone 12 Pro Max",
+        "iPhone14,4": "iPhone 13 mini", "iPhone14,5": "iPhone 13", "iPhone14,2": "iPhone 13 Pro", "iPhone14,3": "iPhone 13 Pro Max",
+        "iPhone14,7": "iPhone 14", "iPhone14,8": "iPhone 14 Plus", "iPhone15,2": "iPhone 14 Pro", "iPhone15,3": "iPhone 14 Pro Max",
+        "iPhone15,4": "iPhone 15", "iPhone15,5": "iPhone 15 Plus", "iPhone16,1": "iPhone 15 Pro", "iPhone16,2": "iPhone 15 Pro Max",
+        "iPhone17,3": "iPhone 16", "iPhone17,4": "iPhone 16 Plus", "iPhone17,1": "iPhone 16 Pro", "iPhone17,2": "iPhone 16 Pro Max",
+        "iPhone17,5": "iPhone 16e",
+        "iPhone18,3": "iPhone 17", "iPhone18,4": "iPhone 17 Pro", "iPhone18,5": "iPhone 17 Pro Max",
+        "iPad13,1": "iPad Air 4", "iPad13,2": "iPad Air 4", "iPad12,1": "iPad 9", "iPad12,2": "iPad 9",
+        "iPad14,8": "iPad Air 11", "iPad14,9": "iPad Air 11", "iPad16,3": "iPad Pro 11", "iPad16,4": "iPad Pro 11",
+    ]
+
+    // MARK: - 原生相册选图（自定义头像）
+
+    private func openPhotoPicker(reqId: String) {
+        pickRequestId = reqId
+        let picker = UIImagePickerController()
+        picker.sourceType = .photoLibrary
+        picker.allowsEditing = false
+        picker.delegate = self
+        present(picker, animated: true, completion: nil)
+    }
+
+    func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey: Any]) {
+        picker.dismiss(animated: true, completion: nil)
+        let reqId = pickRequestId
+        pickRequestId = ""
+        let img = (info[.originalImage] as? UIImage) ?? (info[.editedImage] as? UIImage)
+        guard let image = img, let dataUrl = Self.dataURLForAvatar(image) else {
+            sendImageResult(id: reqId, dataUrl: "")
+            return
+        }
+        sendImageResult(id: reqId, dataUrl: dataUrl)
+    }
+
+    func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+        picker.dismiss(animated: true, completion: nil)
+        let reqId = pickRequestId
+        pickRequestId = ""
+        sendImageResult(id: reqId, dataUrl: "")
+    }
+
+    private func sendImageResult(id: String, dataUrl: String) {
+        guard !id.isEmpty else { return }
+        let safeId = jsQuote(id)
+        let safeUrl = jsQuote(dataUrl)
+        webView?.evaluateJavaScript("window.__naierImageCallback && window.__naierImageCallback('\(safeId)','\(safeUrl)');", completionHandler: nil)
+    }
+
+    /// 头像压缩成 512px 以内的 JPEG dataURL，避免内存过大
+    private static func dataURLForAvatar(_ image: UIImage) -> String? {
+        let maxSide: CGFloat = 512
+        let w = image.size.width, h = image.size.height
+        let scale = min(1, maxSide / max(w, h))
+        let size = CGSize(width: w * scale, height: h * scale)
+        UIGraphicsBeginImageContextWithOptions(size, false, 1)
+        image.draw(in: CGRect(origin: .zero, size: size))
+        let small = UIGraphicsGetImageFromCurrentImageContext()
+        UIGraphicsEndImageContext()
+        guard let data = small?.jpegData(compressionQuality: 0.9) else { return nil }
+        return "data:image/jpeg;base64," + data.base64EncodedString()
     }
 
     private func loadGame(indexURL: URL, version: String) {
@@ -215,7 +395,12 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
         window.NaierBridge = {
           getInsets: function(){ try { return JSON.stringify(window.__naierInsets || {left:0,top:0,right:0,bottom:0}); } catch(e) { return '{"left":0,"top":0,"right":0,"bottom":0}'; } },
           getVersion: function(){ return "\(version)"; },
+          getShellVersion: function(){ return "\(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? version)"; },
           getDeviceId: function(){ return "\(deviceId)"; },
+          getDeviceName: function(){ return "\(jsQuote(deviceName()))"; },
+          pickImage: function(id){ try { window.webkit.messageHandlers.naier.postMessage({type:'pick', id:String(id||'')}); } catch(e){} },
+          applyHotUpdate: function(url, ver){ try { window.webkit.messageHandlers.naier.postMessage({type:'hot', url:String(url||''), version:String(ver||'')}); } catch(e){} },
+          installApk: function(url, ver, notes){ try { window.webkit.messageHandlers.naier.postMessage({type:'apk', url:String(url||''), version:String(ver||''), notes:String(notes||'')}); } catch(e){} },
           share: function(title){ try { window.webkit.messageHandlers.naier.postMessage({type:'share', title:String(title||'')}); } catch(e){} },
           repairResources: function(){ try { window.webkit.messageHandlers.naier.postMessage({type:'repair'}); } catch(e){} },
           httpRequest: function(id, method, url, headersJson, body){ try { window.webkit.messageHandlers.naier.postMessage({type:'http', id:String(id||''), method:String(method||'GET'), url:String(url||''), headers:String(headersJson||'{}'), body:String(body||'')}); } catch(e){} }
@@ -349,6 +534,33 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
             startUpdateCheck()
             return
         }
+        if type == "pick" {
+            let rid = (body["id"] as? String) ?? ""
+            openPhotoPicker(reqId: rid)
+            return
+        }
+        if type == "hot" {
+            // 游戏内点「立即更新」：装补丁后直接重载页面
+            let u = (body["url"] as? String) ?? ""
+            let ver = (body["version"] as? String) ?? ""
+            HotUpdater.applyPatch(url: u, version: ver) { [weak self] newIndex in
+                guard let self = self else { return }
+                if let idx = newIndex {
+                    self.currentIndexURL = idx
+                    self.webView?.loadFileURL(idx, allowingReadAccessTo: idx.deletingLastPathComponent())
+                } else {
+                    let alert = UIAlertController(title: "补丁更新失败", message: "稍后重试，或下次启动游戏时自动更新。", preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "知道了", style: .default, handler: nil))
+                    self.present(alert, animated: true, completion: nil)
+                }
+            }
+            return
+        }
+        if type == "apk" {
+            let u = (body["url"] as? String) ?? ""
+            if let url = URL(string: u) { UIApplication.shared.open(url, options: [:], completionHandler: nil) }
+            return
+        }
         if type == "http" {
             let reqId = (body["id"] as? String) ?? ""
             let method = (body["method"] as? String) ?? "GET"
@@ -375,5 +587,13 @@ final class MainViewController: UIViewController, WKNavigationDelegate, WKUIDele
 
     deinit {
         webView?.configuration.userContentController.removeScriptMessageHandler(forName: "naier")
+    }
+}
+
+extension String {
+    /// SHA-256（十六进制小写），用于按 IDFV 派生稳定的设备 ID
+    func sha256Hex() -> String {
+        let dig = SHA256.hash(data: Data(self.utf8))
+        return dig.map { String(format: "%02x", $0) }.joined()
     }
 }

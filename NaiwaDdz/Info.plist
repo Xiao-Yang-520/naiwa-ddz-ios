@@ -17,13 +17,37 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.3.22</string>
+	<string>1.5.10</string>
 	<key>CFBundleVersion</key>
-	<string>10322</string>
-	<key>LSRequiresIPhoneOS</key>
+	<string>10510</string>
+	<key>UIApplicationSceneManifest</key>
+	<dict>
+		<key>UIApplicationSupportsMultipleScenes</key>
+		<false/>
+		<key>UISceneConfigurations</key>
+		<dict>
+			<key>UIWindowSceneSessionRoleApplication</key>
+			<array>
+				<dict>
+					<key>UISceneConfigurationName</key>
+					<string>Default Configuration</string>
+					<key>UISceneDelegateClassName</key>
+					<string>$(PRODUCT_MODULE_NAME).SceneDelegate</string>
+				</dict>
+			</array>
+		</dict>
+	</dict>
+		<key>NSPhotoLibraryUsageDescription</key>
+	<string>选择照片用作游戏头像</string>
+	<key>NSCameraUsageDescription</key>
+	<string>拍照用作游戏头像</string>
+<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchScreen</key>
-	<dict/>
+	<dict>
+		<key>UIColorName</key>
+		<string>LaunchBg</string>
+	</dict>
 	<key>UIRequiresFullScreen</key>
 	<true/>
 	<key>UIStatusBarHidden</key>
@@ -49,6 +73,9 @@
 	<true/>
 </dict>
 </plist>
+
+
+
 
 
 

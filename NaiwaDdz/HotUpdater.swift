@@ -4,6 +4,9 @@ struct HotResult {
     var indexURL: URL?
     var versionName: String
     var updated: Bool = false
+    /// 有新的完整安装包（IPA）需要更新
+    var hasApkUpdate: Bool = false
+    /// true = 强制更新（不能跳过）；false = 可选更新（可以暂不更新）
     var forceUpdate: Bool = false
     var forceURL: String = ""
     var forceVersion: String = ""
@@ -38,12 +41,47 @@ final class HotUpdater {
 
     static func run(progress: @escaping (String, Int) -> Void, done: @escaping (HotResult) -> Void) {
         DispatchQueue.global(qos: .userInitiated).async {
-            let res = perform(progress: progress)
+            let res = perform(progress: progress, skipFull: false)
             DispatchQueue.main.async { done(res) }
         }
     }
 
-    private static func perform(progress: (String, Int) -> Void) -> HotResult {
+    /// 用户在可选更新弹窗里点了「暂不更新」：跳过完整安装包检查，只做热更新并进入游戏
+    static func runHotOnly(progress: @escaping (String, Int) -> Void, done: @escaping (HotResult) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = perform(progress: progress, skipFull: true)
+            DispatchQueue.main.async { done(res) }
+        }
+    }
+
+    /// 游戏内点「立即更新」：下载指定补丁并装到热更目录，成功后返回新入口地址
+    static func applyPatch(url: String, version: String, completion: @escaping (URL?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let fm = FileManager.default
+            let docs = (try? fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)) ?? fm.temporaryDirectory
+            let hotRoot = docs.appendingPathComponent("hot", isDirectory: true)
+            let hotTmp = docs.appendingPathComponent("hot_tmp", isDirectory: true)
+            var newIndex: URL? = nil
+            if !url.isEmpty, let blob = NetClient.shared.getData(url) {
+                let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
+                let zipURL = cacheDir.appendingPathComponent("hot_patch.zip")
+                try? fm.removeItem(at: zipURL)
+                if (try? blob.write(to: zipURL)) != nil {
+                    do {
+                        try install(zip: zipURL, version: version, bundledVersion: bundledVersion(), hotRoot: hotRoot, tmp: hotTmp)
+                        let idx = hotRoot.appendingPathComponent("www").appendingPathComponent("index.html")
+                        if fm.fileExists(atPath: idx.path) { newIndex = idx }
+                    } catch {
+                        newIndex = nil
+                    }
+                }
+                try? fm.removeItem(at: zipURL)
+            }
+            DispatchQueue.main.async { completion(newIndex) }
+        }
+    }
+
+    private static func perform(progress: (String, Int) -> Void, skipFull: Bool) -> HotResult {
         let fm = FileManager.default
         let docs = (try? fm.url(for: .documentDirectory, in: .userDomainMask, appropriateFor: nil, create: true)) ?? fm.temporaryDirectory
         let hotRoot = docs.appendingPathComponent("hot", isDirectory: true)
@@ -63,7 +101,7 @@ final class HotUpdater {
         if defaults.bool(forKey: "ready") {
             let hotWWW = hotRoot.appendingPathComponent("www")
             if !verifyHotDir(hotWWW) {
-                // 图标 / 角色皮肤 / 语音 / 脚本缺文件：判定热更新目录损坏，清掉并强制重新下载
+                // 图标 / 角色皮肤 / 语音 / 脚本缺文件：判定热更新目录损坏，清掉并重新下载
                 hotCorrupt = true
                 deleteRec(hotRoot)
                 deleteRec(hotTmp)
@@ -77,34 +115,43 @@ final class HotUpdater {
         progress("正在检查文件…", 6)
         Thread.sleep(forTimeInterval: 0.35)
 
+        var items: [[String: Any]] = []
+        var fetched = false
         do {
-            let url = api + "?action=versions"
+            let url = api + "?action=versions&platform=ios&ver=" + currentVersion + "&caps=optfull"
             guard let body = NetClient.shared.getText(url) else { throw HotError.message("版本接口请求失败") }
             guard let data = body.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8) else { throw HotError.message("版本数据无效") }
             guard let json = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { throw HotError.message("版本接口返回的不是 JSON") }
             if !truthy(json["ok"]) { throw HotError.message("versions 接口返回失败") }
+            items = (json["items"] as? [[String: Any]]) ?? []
+            fetched = true
+        } catch {
+            fetched = false
+        }
 
-            let items = (json["items"] as? [[String: Any]]) ?? []
-            let best = pickLatest(items)
+        // 1) 先看完整安装包：最低版本 = 线上最新「强制更新」完整包的版本，
+        //    安装包内置版本低于它时，哪怕最新的是热更新，也必须先装最新的强制更新完整包
+        if fetched && !skipFull, let pkg = pickFullPackage(items, bundledVersion: bundleVer) {
+            res.hasApkUpdate = true
+            res.forceUpdate = pkg.force
+            res.forceURL = pkg.url
+            res.forceVersion = pkg.version
+            res.notes = pkg.notes
+            res.versionName = currentVersion
+            progress("发现新版本 v\(pkg.version)", 24)
+            Thread.sleep(forTimeInterval: 0.2)
+            return res
+        }
+
+        // 2) 热更新补丁：打开软件直接自动装好，不询问
+        do {
+            if !fetched { throw HotError.message("版本接口请求失败") }
+            let best = pickLatestHot(items)
             let onlineVer = best.flatMap { ($0["version"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) } ?? ""
 
             if let item = best, hotCorrupt || compareVersion(onlineVer, currentVersion) > 0 {
-                let mode = ((item["mode"] as? String) ?? "hot").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-                let force = truthy(item["force"])
                 let dl = ((item["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                let notes = ((item["notes"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
                 let size = (item["size"] as? NSNumber)?.int64Value ?? 0
-
-                if force || mode == "full" {
-                    res.forceUpdate = true
-                    res.forceURL = dl
-                    res.forceVersion = onlineVer
-                    res.notes = notes
-                    res.versionName = onlineVer
-                    progress("发现新版本 v\(onlineVer)，需要更新后才能继续", 60)
-                    Thread.sleep(forTimeInterval: 0.2)
-                    return res
-                }
 
                 if dl.isEmpty { throw HotError.message("更新条目缺少下载地址") }
                 progress("正在检查配置… v\(onlineVer)", 14)
@@ -151,7 +198,42 @@ final class HotUpdater {
         return res
     }
 
-    private static func pickLatest(_ items: [[String: Any]]) -> [String: Any]? {
+    /// 挑出平台允许（ios / general）、版本高于当前安装包内置版本的完整安装包（取最高一条）。
+    /// 返回的 force = 是否必须安装：安装包版本低于「最低版本」（线上最新强制更新完整包的版本）就必须装。
+    private static func pickFullPackage(_ items: [[String: Any]], bundledVersion: String) -> (version: String, url: String, notes: String, force: Bool)? {
+        var best: [String: Any]? = nil
+        var bestVer = ""
+        var bestPrio = 0
+        var minForce = ""
+        for it in items {
+            let plat = ((it["platform"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if plat != "ios" && plat != "general" { continue }
+            let mode = ((it["mode"] as? String) ?? "hot").trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let url = ((it["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            let ver = ((it["version"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if url.isEmpty || ver.isEmpty { continue }
+            let force = truthy(it["force"])
+            let isFull = force || mode == "full"
+            if !isFull { continue }
+            if force && compareVersion(ver, minForce) > 0 { minForce = ver }
+            if compareVersion(ver, bundledVersion) <= 0 { continue }
+            let prio = plat == "ios" ? 3 : 2
+            let cmp = compareVersion(ver, bestVer)
+            if best == nil || cmp > 0 || (cmp == 0 && prio > bestPrio) {
+                best = it
+                bestVer = ver
+                bestPrio = prio
+            }
+        }
+        guard let b = best else { return nil }
+        let bUrl = ((b["url"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let bNotes = ((b["notes"] as? String) ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let mandatory = !minForce.isEmpty && compareVersion(bundledVersion, minForce) < 0
+        return (bestVer, bUrl, bNotes, mandatory)
+    }
+
+    /// 挑出最新热更新条目（跳过 force/full 强制更新条目）；热更新资源全平台通用：安卓端发布的 hot zip 也供 iOS 使用
+    private static func pickLatestHot(_ items: [[String: Any]]) -> [String: Any]? {
         var best: [String: Any]? = nil
         var bestVer = ""
         var bestPrio = 0
@@ -163,13 +245,8 @@ final class HotUpdater {
             if url.isEmpty || ver.isEmpty { continue }
             let force = truthy(it["force"])
             let isFull = force || mode == "full"
-            if isFull {
-                // 强制更新仅认 iOS 或通用平台的安装包，安卓 APK 不处理
-                if plat != "ios" && plat != "general" { continue }
-            } else {
-                // 热更新资源全平台通用：安卓端发布的 hot zip 也供 iOS 使用
-                if plat != "ios" && plat != "general" && plat != "android" { continue }
-            }
+            if isFull { continue }
+            if plat != "ios" && plat != "general" && plat != "android" { continue }
             let prio = plat == "ios" ? 3 : (plat == "general" ? 2 : 1)
             let cmp = compareVersion(ver, bestVer)
             if best == nil || cmp > 0 || (cmp == 0 && prio > bestPrio) {
